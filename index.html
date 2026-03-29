@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Spider Tycoon Deluxe</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #111; font-family: 'Courier New', Courier, monospace; touch-action: none; color: white; }
+        canvas { display: block; z-index: 1; }
+        
+        /* Interface Principal */
+        #ui { position: absolute; top: 10px; left: 10px; background: rgba(0,0,0,0.85); padding: 15px; border-radius: 10px; border: 2px solid #ff4444; z-index: 10; pointer-events: auto; width: 220px; }
+        .stat { font-size: 18px; margin-bottom: 5px; font-weight: bold; }
+        .spider-stat { color: #ff4444; }
+        .coin-stat { color: #ffd700; }
+        
+        /* Botões da Loja */
+        button { background: #333; border: 1px solid #555; color: white; padding: 8px; margin-top: 8px; cursor: pointer; border-radius: 5px; width: 100%; font-size: 14px; transition: background 0.2s; }
+        button:hover:not(:disabled) { background: #444; }
+        button:disabled { background: #222; color: #666; cursor: not-allowed; border-color: #333; }
+        .btn-active { background: #ff4444; border-color: #ff6666; }
+        .btn-active:hover { background: #ff6666; }
+        .btn-coin { background: #ffd700; color: black; border-color: #ffaa00; }
+        .btn-coin:hover:not(:disabled) { background: #ffea00; }
+
+        /* Habilidade com Cooldown */
+        #abilityStatus { font-size: 12px; color: #aaa; margin-top: 2px; text-align: center; }
+
+        /* Sobreposição de Modo de Jogo */
+        #gameModeOverlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.9); display: none; justify-content: center; align-items: center; z-index: 20; flex-direction: column; }
+        #gameModeOverlay h1 { font-size: 40px; color: #ff4444; margin-bottom: 20px; text-align: center; }
+        #ballMinigame { display: none; width: 100px; height: 100px; background: white; border-radius: 50%; cursor: pointer; transition: transform 0.1s; }
+    </style>
+</head>
+<body>
+
+    <div id="ui">
+        <div class="stat spider-stat">Teias: <span id="spiderCount">0</span></div>
+        <div class="stat coin-stat">Moedas: <span id="coinCount">0</span></div>
+        <hr style="border-color: #444;">
+        
+        <button id="btnPowerUp" class="btn-active" onclick="useAbility()" disabled>Habilidade: 5 Teias (CD: 10s)</button>
+        <div id="abilityStatus">Recarregando...</div>
+        
+        <button id="btnHelper" onclick="buyUpgrade('helper')">Mais 4 Teias/seg (Custo: 50 Teias)</button>
+        <button id="btnGravityZero" class="btn-coin" onclick="buyUpgrade('gravityZero')">Gravidade Zero (Custo: 100 Moedas)</button>
+        <button id="btnRunnerMode" class="btn-coin" onclick="buyUpgrade('runnerMode')">Modo Corredor (Custo: 200 Moedas)</button>
+    </div>
+
+    <div id="gameModeOverlay">
+        <h1 id="overlayTitle">MODO CORREDOR!</h1>
+        <div id="ballMinigame" onclick="clickBall()"></div>
+        <button style="width: 200px; margin-top: 20px;" onclick="restartGame()">Reiniciar Tudo</button>
+    </div>
+
+    <canvas id="game"></canvas>
+
+    <script>
+        // CONFIGURAÇÃO DO CANVAS
+        const canvas = document.getElementById('game');
+        const ctx = canvas.getContext('2d');
+        function resize() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+        }
+        window.addEventListener('resize', resize);
+        resize();
+
+        // ESTADO DO JOGO (PROGRESSÃO)
+        let state = {
+            teias: 0,
+            moedas: 0,
+            teiasPorClique: 1,
+            ajudantes: 0, // Gera 1 teia/seg cada
+            teiasPorAjudante: 1,
+            gravidadeZeroAtiva: false,
+            modoCorredorAtivo: false,
+            velocidadeCorredor: 0,
+            maxVelocidadeCorredor: 5,
+            miniGameBolaAtivo: false,
+            tamanhoBola: 50,
+            cooldownHabilidade: false,
+            tempoCooldown: 10, // segundos
+            gravidadeBase: 0.15 // GRAVIDADE MAIS LENTA PARA O SEU IRMÃO
+        };
+
+        // OBJETOS DO JOGO (FÍSICA)
+        let player = {
+            x: canvas.width / 2,
+            y: canvas.height / 2,
+            vx: 0,
+            vy: 0,
+            radius: 10,
+            color: '#ff4444'
+        };
+
+        let tether = { x: 0, y: 0, active: false };
+        let coins = []; // Lista de moedas no chão
+        let obstacles = []; // Obstáculos do modo corredor
+        let frameCount = 0;
+
+        // --- SISTEMA DE UI E LOJA ---
+        function updateUI() {
+            document.getElementById('spiderCount').innerText = Math.floor(state.teias);
+            document.getElementById('coinCount').innerText = state.moedas;
+
+            // Gerenciar disponibilidade dos botões
+            document.getElementById('btnHelper').disabled = state.teias < 50 || state.modoCorredorAtivo;
+            document.getElementById('btnGravityZero').disabled = state.moedas < 100 || state.gravidadeZeroAtiva || state.modoCorredorAtivo;
+            document.getElementById('btnRunnerMode').disabled = state.moedas < 200 || state.modoCorredorAtivo;
+            
+            // Habilidade (5 teias)
+            const btnAbility = document.getElementById('btnPowerUp');
+            btnAbility.disabled = state.cooldownHabilidade || state.modoCorredorAtivo;
+            const statusAbility = document.getElementById('abilityStatus');
+            if (state.cooldownHabilidade) {
+                statusAbility.innerText = `Aguarde ${state.tempoCooldown}s`;
+            } else {
+                statusAbility.innerText = "Pronto!";
+            }
+        }
+
+        // --- LÓGICA DA LOJA E UPGRADES ---
+        function buyUpgrade(type) {
+            if (state.modoCorredorAtivo) return; // Não compra no modo corredor
+
+            if (type === 'helper' && state.teias >= 50) {
+                state.teias -= 50;
+                state.ajudantes++;
+                state.teiasPorAjudante = 4; // Agora ganha 4 teias
+                document.getElementById('btnHelper').innerText = `Ajudante Activo (+${state.ajudantes * 4} T/s)`;
+            } else if (type === 'gravityZero' && state.moedas >= 100) {
+                state.moedas -= 100;
+                state.gravidadeZeroAtiva = true;
+                state.gravidadeBase = 0; // Gravidade Zero!
+                player.vy = 0; // Para a queda
+                document.getElementById('btnGravityZero').innerText = "Gravidade Zero ACTIVADA!";
+            } else if (type === 'runnerMode' && state.moedas >= 200) {
+                state.moedas -= 200;
+                activateRunnerMode();
+            }
+            updateUI();
+        }
+
+        // --- HABILIDADE ESPECIAL (5 TEIAS) ---
+        function useAbility() {
+            if (state.cooldownHabilidade || state.modoCorredorAtivo) return;
+
+            state.teias += 5; // Ganha 5 teias de uma vez
+            state.cooldownHabilidade = true;
+            updateUI();
+
+            // Iniciar Cooldown
+            let timeLeft = state.tempoCooldown;
+            const countdownInterval = setInterval(() => {
+                timeLeft--;
+                if (timeLeft <= 0) {
+                    clearInterval(countdownInterval);
+                    state.cooldownHabilidade = false;
+                    updateUI();
+                } else {
+                    document.getElementById('abilityStatus').innerText = `Aguarde ${timeLeft}s`;
+                }
+            }, 1000);
+        }
+
+        // --- SISTEMA DE MOEDAS ---
+        function spawnCoin() {
+            if (state.modoCorredorAtivo) return;
+            // Cria uma moeda em uma posição aleatória no chão
+            coins.push({
+                x: Math.random() * (canvas.width - 20) + 10,
+                y: canvas.height - 50,
+                radius: 8,
+                collected: false
+            });
+        }
+        // Spawnar moeda a cada 5 segundos
+        setInterval(spawnCoin, 5000);
+
+        // --- MODO CORREDOR (NOVO JOGO) ---
+        function activateRunnerMode() {
+            state.modoCorredorAtivo = true;
+            state.velocidadeCorredor = 1;
+            tether.active = false;
+            player.vx = 0;
+            player.vy = 0;
+            player.x = 100; // Posição fixa no corredor
+            
+            // Esconder UI normal e mostrar a sobreposição
+            document.getElementById('ui').style.display = 'none';
+            const overlay = document.getElementById('gameModeOverlay');
+            overlay.style.display = 'flex';
+            document.getElementById('overlayTitle').innerText = "MODO CORREDOR! DESVIE!";
+            
+            // Limpar moedas e teias antigas
+            coins = [];
+            obstacles = [];
+        }
+
+        function createObstacle() {
+            if (!state.modoCorredorAtivo || state.miniGameBolaAtivo) return;
+            // Cria um obstáculo vindo da direita
+            obstacles.push({
+                x: canvas.width,
+                y: canvas.height - 60, // No chão
+                width: 20,
+                height: 40,
+                passed: false
+            });
+        }
+
+        // --- MINI-GAME FINAL DA BOLA ---
+        function startBallMinigame() {
+            state.miniGameBolaAtivo = true;
+            obstacles = []; // Limpa obstáculos
+            
+            const overlay = document.getElementById('gameModeOverlay');
+            document.getElementById('overlayTitle').innerText = "CLIQUE NA BOLA!";
+            const ball = document.getElementById('ballMinigame');
+            ball.style.display = 'block';
+            state.tamanhoBola = 50; // Tamanho inicial
+            updateBallSize();
+        }
+
+        function clickBall() {
+            if (!state.miniGameBolaAtivo) return;
+            state.tamanhoBola += 10; // Aumenta o tamanho
+            updateBallSize();
+            
+            // Efeito de feedback visual
+            const ball = document.getElementById('ballMinigame');
+            ball.style.transform = 'scale(1.1)';
+            setTimeout(() => ball.style.transform = 'scale(1)', 100);
+        }
+
+        function updateBallSize() {
+            const ball = document.getElementById('ballMinigame');
+            ball.style.width = state.tamanhoBola + 'px';
+            ball.style.height = state.tamanhoBola + 'px';
+        }
+
+        // --- REINICIAR TUDO ---
+        function restartGame() {
+            // Recarrega a página para resetar todo o estado
+            location.reload();
+        }
+
+        // --- LOOP PRINCIPAL DO JOGO (ENGINE) ---
+        function loop() {
+            ctx.fillStyle = "rgba(17, 17, 17, 0.4)"; // Efeito de rastro
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            if (!state.modoCorredorAtivo) {
+                // --- MODO NORMAL: FÍSICA E BALANÇO ---
+                
+                // Aplicar Gravidade (Pode ser Zero)
+                player.vy += state.gravidadeBase;
+
+                // Lógica de Balanço
+                if (tether.active) {
+                    let dx = tether.x - player.x;
+                    let dy = tether.y - player.y;
+                    let dist = Math.sqrt(dx*dx + dy*dy);
+                    
+                    // Força da teia (suave)
+                    player.vx += dx * 0.005;
+                    player.vy += dy * 0.005;
+
+                    // Desenhar Teia
+                    ctx.beginPath();
+                    ctx.moveTo(player.x, player.y);
+                    ctx.lineTo(tether.x, tether.y);
+                    ctx.strokeStyle = "white";
+                    ctx.lineWidth = 2;
+                    ctx.stroke();
+                }
+
+                // Movimento
+                player.x += player.vx;
+                player.y += player.vy;
+                player.vx *= 0.99; // Atrito
+                player.vy *= 0.99;
+
+                // Colisão com o Chão
+                if (player.y > canvas.height - 40) {
+                    player.y = canvas.height - 40;
+                    player.vy *= -0.2; // Quica bem pouco
+                }
+                // Colisão com Paredes
+                if (player.x < 10) player.x = 10;
+                if (player.x > canvas.width - 10) player.x = canvas.width - 10;
+
+                // Desenhar Moedas e Verificar Coleta
+                coins.forEach((coin, index) => {
+                    if (!coin.collected) {
+                        ctx.beginPath();
+                        ctx.arc(coin.x, coin.y, coin.radius, 0, Math.PI*2);
+                        ctx.fillStyle = "#ffd700"; // Dourado
+                        ctx.fill();
+                        ctx.strokeStyle = "#ffaa00";
+                        ctx.stroke();
+
+                        // Verificar colisão (coleta)
+                        let dx = player.x - coin.x;
+                        let dy = player.y - coin.y;
+                        if (Math.sqrt(dx*dx + dy*dy) < player.radius + coin.radius) {
+                            coin.collected = true;
+                            state.moedas += 1; // Ganha 1 moeda
+                            updateUI();
+                        }
+                    }
+                });
+                // Remover moedas coletadas
+                coins = coins.filter(c => !c.collected);
+
+                // Gerar Teias por Ajudantes (1 teia/seg)
+                frameCount++;
+                if (frameCount % 60 === 0 && state.ajudantes > 0) { // Aproximadamente 1s
+                    state.teias += state.ajudantes * state.teiasPorAjudante;
+                    updateUI();
+                }
+
+            } else {
+                // --- MODO CORREDOR: DESVIAR E ACELERAR ---
+                if (!state.miniGameBolaAtivo) {
+                    // Aumentar velocidade gradualmente
+                    state.velocidadeCorredor += 0.001;
+                    if (state.velocidadeCorredor > state.maxVelocidadeCorredor) {
+                        startBallMinigame(); // Ativa mini-game final
+                    }
+
+                    // Gerar obstáculos
+                    if (frameCount % (Math.floor(100 / state.velocidadeCorredor)) === 0) {
+                        createObstacle();
+                    }
+                    frameCount++;
+
+                    // Mover e Desenhar Obstáculos
+                    obstacles.forEach((obs, index) => {
+                        obs.x -= state.velocidadeCorredor; // Move para a esquerda
+
+                        ctx.fillStyle = "#ff4444";
+                        ctx.fillRect(obs.x, obs.y, obs.width, obs.height);
+
+                        // Verificar Colisão
+                        if (player.x + player.radius > obs.x &&
+                            player.x - player.radius < obs.x + obs.width &&
+                            player.y + player.radius > obs.y) {
+                            // Bateu! Reinicia o modo
+                            activateRunnerMode();
+                        }
+                    });
+                    // Remover obstáculos que saíram da tela
+                    obstacles = obstacles.filter(o => o.x > -o.width);
+
+                    // Pulo no Modo Corredor (Física simples)
+                    player.vy += 0.5; // Gravidade forte no corredor
+                    player.y += player.vy;
+                    if (player.y > canvas.height - 40) {
+                        player.y = canvas.height - 40;
+                        player.vy = 0;
+                    }
+                }
+            }
+
+            // --- DESENHAR O STICKMAN (Sempre) ---
+            drawStickman(player.x, player.y, player.color);
+
+            requestAnimationFrame(loop);
+        }
+
+        function drawStickman(x, y, color) {
+            ctx.strokeStyle = color;
+            ctx.lineWidth = 4;
+            ctx.beginPath();
+            // Cabeça
+            ctx.arc(x, y - 25, 8, 0, Math.PI * 2);
+            // Corpo
+            ctx.moveTo(x, y - 17); ctx.lineTo(x, y);
+            // Pernas
+            ctx.moveTo(x, y); ctx.lineTo(x - 10, y + 15);
+            ctx.moveTo(x, y); ctx.lineTo(x + 10, y + 15);
+            // Braços (Diferente se estiver balançando)
+            ctx.moveTo(x, y - 10); ctx.lineTo(x - 12, y - 5);
+            ctx.moveTo(x, y - 10); ctx.lineTo(x + 12, y - 5);
+            ctx.stroke();
+        }
+
+        // --- CONTROLES (MOUSE E TOUCH) ---
+        function getPos(e) {
+            if (e.touches) return { x: e.touches[0].clientX, y: e.touches[0].clientY };
+            return { x: e.clientX, y: e.clientY };
+        }
+
+        function startAction(e) {
+            if (state.modoCorredorAtivo) {
+                // Pulo no modo corredor
+                if (player.y === canvas.height - 40) {
+                    player.vy = -12; // Força do pulo
+                }
+                return;
+            }
+
+            // Modo normal: Teia
+            const pos = getPos(e);
+            tether.x = pos.x;
+            tether.y = pos.y;
+            tether.active = true;
+            
+            // Ganhar Teia por Clique
+            state.teias += state.teiasPorClique;
+            updateUI();
+        }
+
+        function endAction() {
+            tether.active = false;
+        }
+
+        // Eventos de Mouse
+        canvas.addEventListener('mousedown', startAction);
+        window.addEventListener('mouseup', endAction);
+        // Eventos de Touch (Celular)
+        canvas.addEventListener('touchstart', (e) => { startAction(e); e.preventDefault(); }, {passive: false});
+        window.addEventListener('touchend', endAction);
+
+        // INICIAR O JOGO
+        updateUI();
+        loop();
+
+<hr style="border-color: #444;">
+<div style="font-size: 12px; color: #aaa; margin-bottom: 5px;">CÓDIGO SECRETO:</div>
+<input type="text" id="cheatField" placeholder="Digite aqui..." style="width: 70%; padding: 5px; border-radius: 5px; border: none;">
+<button id="btnCheat" onclick="checkCheat()" style="width: 25%; display: inline-block; margin-top: 0; padding: 5px;">OK</button>
+
+function checkCheat() {
+    let campo = document.getElementById('cheatField');
+    let codigo = campo.value;
+
+    if (codigo === "200") {
+        state.moedas += 200; // ADICIONA AS 200 MOEDAS!
+        alert("CÓDIGO ACEITO: +200 MOEDAS!");
+        campo.value = ""; // LIMPA O CAMPO
+        updateUI();
+    } else {
+        alert("CÓDIGO ERRADO!");
+        campo.value = "";
+    }
+}
+
+ </script>
+</body>
+</html>
